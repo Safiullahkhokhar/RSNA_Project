@@ -36,7 +36,6 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: "pip"
 
       - name: Install Python dependencies and Chromium
         run: |
@@ -83,7 +82,7 @@ jobs:
           NEXT_IDX=$((BATCH_INDEX + 1))
           if [ "$NEXT_IDX" -le "$MAX_BATCHES" ]; then
             echo "Triggering next batch ($NEXT_IDX / $MAX_BATCHES)..."
-            gh workflow run scrape.yml --ref "${{ github.ref_name }}" -f batch_index="$NEXT_IDX" -f max_batches="$MAX_BATCHES" || true
+            gh workflow run scraper.yml --ref "${{ github.ref_name }}" -f batch_index="$NEXT_IDX" -f max_batches="$MAX_BATCHES" || true
           else
             echo "Reached max_batches ($MAX_BATCHES); stopping chain."
           fi
