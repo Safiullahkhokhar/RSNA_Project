@@ -72,17 +72,16 @@ jobs:
             echo "No new checkpoint or Excel changes to commit."
           fi
 
-      - name: Chain next batch if more work remains
-        if: always() && github.event_name == 'workflow_dispatch'
+      - name: Restore RSNA session state from secret if present
         env:
-          GH_TOKEN: ${{ github.token }}
-          BATCH_INDEX: ${{ inputs.batch_index || '1' }}
-          MAX_BATCHES: ${{ inputs.max_batches || '6' }}
+          RSNA_STORAGE_STATE_B64: ${{ secrets.RSNA_STORAGE_STATE_B64 }}
         run: |
-          NEXT_IDX=$((BATCH_INDEX + 1))
-          if [ "$NEXT_IDX" -le "$MAX_BATCHES" ]; then
-            echo "Triggering next batch ($NEXT_IDX / $MAX_BATCHES)..."
-            gh workflow run scraper.yml --ref "${{ github.ref_name }}" -f batch_index="$NEXT_IDX" -f max_batches="$MAX_BATCHES" || true
-          else
-            echo "Reached max_batches ($MAX_BATCHES); stopping chain."
+          CLEAN_B64=$(printf '%s' "$RSNA_STORAGE_STATE_B64" | tr -d '[:space:]')
+          if [ -n "$CLEAN_B64" ]; then
+            if printf '%s' "$CLEAN_B64" | base64 -d > rsna_storage_state.json 2>/dev/null; then
+              echo "Restored rsna_storage_state.json successfully."
+            else
+              rm -f rsna_storage_state.json
+              echo "::warning::RSNA_STORAGE_STATE_B64 was not valid Base64; continuing without restored storage state."
+            fi
           fi
