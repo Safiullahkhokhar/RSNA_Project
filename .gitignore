@@ -1,0 +1,5 @@
+rsna_browser_profile/
+rsna_storage_state.json
+*.tmp
+*.tmp.xlsx
+__pycache__/
