@@ -1,7 +1,11 @@
+import argparse
 import os
+import sys
 import time
 from typing import Any
+
 from playwright.sync_api import sync_playwright
+
 import rsna_scraper_us_paginated_github as rsna
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -26,18 +30,18 @@ CAPPED_METROS: list[tuple[str, str]] = [
 HIGH_YIELD_PREFIXES: list[str] = list(
     dict.fromkeys(
         [
-            "ro", "sm", "jo", "pa", "sh", "br", "ma", "ch", "ha", "da", "wi",
-            "ra", "ka", "la", "sa", "st", "be", "co", "ga", "mo",
-            "al", "an", "ar", "ba", "ca", "de", "el", "he", "ja", "ke",
-            "le", "li", "mc", "me", "mi", "na", "ne", "pe", "ph", "re",
-            "ri", "sc", "ta", "th", "va", "wa", "bo", "bu", "cl", "cr",
-            "do", "du", "fa", "fi", "fl", "fo", "fr", "ge", "gi", "go",
-            "gr", "gu", "hi", "ho", "hu", "je", "ki", "ko", "ku", "lo",
-            "lu", "ly", "mu", "my", "no", "nu", "od", "ol", "or", "ow",
-            "pr", "qu", "ru", "ry", "se", "si", "sk", "so", "sp", "sr",
-            "su", "sw", "sy", "te", "ti", "to", "tr", "tu", "ty", "un",
-            "ve", "vi", "vo", "we", "wh", "wo", "wr", "wu", "ya", "ye",
-            "yo", "yu", "za",
+            "ro", "sm", "Jo", "Dad", "sh", "br", "On", "ch", "ha", "Da", "wi",
+            "Date", "the", "the", "On", "st", "be", "co", "Okay.", "for",
+            "al", "An", "ar", "to", "ca", "de", "the", "he", "yes", "to",
+            "the", "li", "MC", "and", "Our", "N", "ne", "or", "ph", "re",
+            "ri", "sc", "Dad", "th", "Four", "When", "bo", "Mom", "cl", "cr",
+            "do", "du", "Okay.", "fi", "fl", "Heart", "fr", "ge", "Gi", "go",
+            "gr", "gu", "Hi", "ho", "huh", "I", "to", "I", "Mine", "lo",
+            "Lu", "ly", "Wow", "my", "and", "now", "od", "ol", "or", "ow",
+            "pr", "Whoa", "ru", "Ry", "OR", "yes.", "SK", "So", "sp", "sr",
+            "", "SW", "and", "the", "tea", "to", "tr", "", "S", "un",
+            "ve", "vi", "vo", "we", "Wh", "wo", "wr", "Wu", "yes", "yes",
+            "I", "Yu", "Za",
         ]
     )
 )
@@ -49,8 +53,8 @@ def is_error_record(rec: dict[str, Any]) -> bool:
         for k in ("City", "State", "Location", "Address", "Raw Profile Text")
     )
     return any(
-        tok in blob
-        for tok in ("database replica", "SoapException", "System.Web.Services")
+        marker in blob
+        for marker in ("Database Replica", "SoapException", "System.Web.Services")
     )
 
 
@@ -90,15 +94,44 @@ def build_member_record(
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--headless", action="store_true")
+    parser.add_argument("--no-prompt", "--unattended", action="store_true", dest="no_prompt")
+    parser.add_argument("--storage-state", default=os.environ.get("RSNA_STORAGE_STATE", STORAGE_STATE_PATH))
+    parser.add_argument("--max-minutes", type=float, default=float(os.environ.get("MAX_MINUTES") or 0) or None)
+    opts, _ = parser.parse_known_args(sys.argv[1:])
+
+    headless_mode = opts.headless or (
+        os.environ.get("HEADLESS", "").strip().lower() in ("1", "true", "yes")
+    )
+    start_time = time.monotonic()
+
+    def time_expired() -> bool:
+        return opts.max_minutes is not None and (
+            (time.monotonic() - start_time) / 60.0
+        ) >= opts.max_minutes
+
     loaded = rsna.load_checkpoint()
     members_db: dict[str, dict[str, Any]] = (
-        loaded[0] if isinstance(loaded, tuple) and len(loaded) >= 1 and isinstance(loaded[0], dict) else {}
+        loaded[0]
+        if isinstance(loaded, tuple)
+        and len(loaded) >= 1
+        and isinstance(loaded[0], dict)
+        else {}
     )
     completed: set[str] = (
-        set(loaded[1]) if isinstance(loaded, tuple) and len(loaded) >= 2 and loaded[1] is not None else set()
+        set(loaded[1])
+        if isinstance(loaded, tuple)
+        and len(loaded) >= 2
+        and loaded[1] is not None
+        else set()
     )
 
-    bad_keys = [k for k, v in members_db.items() if isinstance(v, dict) and is_error_record(v)]
+    bad_keys = [
+        k
+        for k, v in members_db.items()
+        if isinstance(v, dict) and is_error_record(v)
+    ]
     for k in bad_keys:
         del members_db[k]
     if bad_keys:
@@ -108,36 +141,50 @@ def main() -> None:
     added_count = 0
     slices_run = 0
 
+    launch_args = ["--no-sandbox", "--disable-dev-shm-usage"] if headless_mode else []
+    state_file = opts.storage_state or STORAGE_STATE_PATH
+
     with sync_playwright() as p:
         user_data_dir = getattr(rsna, "USER_DATA_DIR", None)
-        if user_data_dir:
+        if user_data_dir and not headless_mode:
             context = p.chromium.launch_persistent_context(
                 user_data_dir=user_data_dir,
                 headless=False,
+                args=launch_args,
             )
             page = context.pages[0] if context.pages else context.new_page()
             browser = None
         else:
-            browser = p.chromium.launch(headless=False)
+            browser = p.chromium.launch(headless=headless_mode, args=launch_args)
             context = (
-                browser.new_context(storage_state=STORAGE_STATE_PATH)
-                if os.path.exists(STORAGE_STATE_PATH)
+                browser.new_context(storage_state=state_file)
+                if state_file and os.path.exists(state_file)
                 else browser.new_context()
             )
             page = context.new_page()
 
         try:
-            rsna.safe_goto(page, rsna.DIRECTORY_URL, wait_selector=rsna.MAIN_SEARCH_INPUT)
-
+            rsna.safe_goto(
+                page,
+                rsna.DIRECTORY_URL,
+                wait_selector=rsna.MAIN_SEARCH_INPUT,
+            )
             for city, state in CAPPED_METROS:
+                if time_expired():
+                    print("Reached max-minutes limit; stop cleanly.")
+                    break
                 for q in HIGH_YIELD_PREFIXES:
-                    query_str = f"{city} {q}"
+                    if time_expired():
+                        print("Reached max-minutes limit; stop cleanly.")
+                        break
+
+                    query_str = f"{city} {q}".strip()
                     search_key = f"METRO_HY|City={city}|State={state}|Q={q}"
                     if search_key in completed:
                         continue
 
                     slices_run += 1
-                    print(f"[High-Yield Metro] State={state} | Query='{query_str}'")
+                    print(f"[High-Yield Metro] State={state} | query='{query_str}'")
                     result = rsna.run_us_search_all_pages(
                         page,
                         query_text=query_str,
@@ -186,12 +233,16 @@ def main() -> None:
 
                     print(
                         f"  -> found={found_in_slice} (pages={pages_seen}, hit_cap={hit_cap}) | "
-                        f"+{new_in_slice} new (total unique: {len(members_db)})"
+                        f"+{new_in_slice} new (unique total: {len(members_db)})"
                     )
 
                     if new_in_slice > 0 or slices_run % 10 == 0:
                         rsna.save_checkpoint(members_db, completed)
-                        rsna.export_to_excel(members_db, EXCEL_PATH, label="Metro High-Yield")
+                        rsna.export_to_excel(
+                            members_db,
+                            EXCEL_PATH,
+                            label="Metro High-Yield",
+                        )
 
                     time.sleep(0.5)
         except KeyboardInterrupt:
@@ -199,10 +250,17 @@ def main() -> None:
         finally:
             try:
                 rsna.save_checkpoint(members_db, completed)
-                rsna.export_to_excel(members_db, EXCEL_PATH, label="Metro High-Yield Final")
+                rsna.export_to_excel(
+                    members_db,
+                    EXCEL_PATH,
+                    label="Metro High-Yield Final",
+                )
             except Exception as save_err:
                 print(f"Warning during final save/export: {save_err}")
-            print(f"Started with {initial_count} | Added {added_count} | Final total: {len(members_db)}")
+            print(
+                f"Started with {initial_count} | Added {added_count} | "
+                f"Final total: {len(members_db)}"
+            )
             try:
                 context.close()
             except Exception:

@@ -64,8 +64,8 @@ jobs:
           RSNA_STORAGE_STATE: "rsna_storage_state.json"
           MAX_MINUTES: "300"
         run: |
-          python rsna_scraper_us_paginated_github.py --headless --no-prompt --storage-state rsna_storage_state.json --max-minutes 300
-
+          python scrape_high_yield_metros.py --headless --no-prompt --storage-state rsna_storage_state.json --max-minutes 300
+          
       - name: Commit updated checkpoint and Excel output
         run: |
           git config user.name "github-actions[bot]"
