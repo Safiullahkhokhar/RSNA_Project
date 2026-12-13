@@ -1,5 +1,26 @@
-rsna_browser_profile/
-rsna_storage_state.json
-*.tmp
-*.tmp.xlsx
 __pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Playwright session & browser profile data
+rsna_storage_state.json
+*user_data*
+*profile*
+playwright-data/
+
+# Intermediate checkpoints, chunk folders, logs, and extra Excel files
+*checkpoint*.json
+rsna_us_chunks/
+rsna_us_new_run.json
+rsna_us_state_scraper.json
+*.tmp
+*.log
+output.txt
+RSNA_DATA*.xlsx
+RSNA_US_Members.xlsx
+RSNA_US_Members_Cleaned.xlsx
+RSNA_US_Members_Client_Deliverable.xlsx
