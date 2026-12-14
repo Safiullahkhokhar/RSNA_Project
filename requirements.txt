@@ -1,0 +1,9 @@
+cd C:\Users\SafiUllah\GeminiClientProSolve\RSNA_Scraper
+@"
+pandas
+openpyxl
+playwright
+"@ | Set-Content -Path .\requirements.txt -Encoding UTF8
+git add requirements.txt
+git commit -m "Add requirements.txt for workflow verification"
+git push origin main
