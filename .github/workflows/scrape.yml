@@ -66,6 +66,16 @@ jobs:
         run: |
           python scrape_high_yield_metros.py --headless --no-prompt --storage-state rsna_storage_state.json --max-minutes 300
 
+      - name: Upload backup artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rsna-checkpoint-batch-${{ inputs.batch_index || 'scheduled' }}
+          path: |
+            RSNA_US_Members_All.xlsx
+            rsna_us_paginated_checkpoint.json
+          retention-days: 7
+
       - name: Commit updated checkpoint and Excel output
         run: |
           git config user.name "github-actions[bot]"
