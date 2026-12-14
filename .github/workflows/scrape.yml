@@ -65,15 +65,21 @@ jobs:
           MAX_MINUTES: "300"
         run: |
           python scrape_high_yield_metros.py --headless --no-prompt --storage-state rsna_storage_state.json --max-minutes 300
-          
+
       - name: Commit updated checkpoint and Excel output
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -f rsna_us_paginated_checkpoint.json RSNA_US_Members_All.xlsx || true
-          if ! git diff --staged --quiet; then
-            git commit -m "chore: checkpoint RSNA records [batch ${{ inputs.batch_index || 'scheduled' }}]"
-            git push
+          git add -f RSNA_US_Members_All.xlsx rsna_us_paginated_checkpoint.json
+          if ! git diff --cached --quiet; then
+            BATCH_LABEL="${{ inputs.batch_index || 'scheduled' }}"
+            git commit -m "chore: checkpoint RSNA records [batch ${BATCH_LABEL}]"
+            for i in 1 2 3; do
+              if git push origin HEAD:main; then
+                break
+              fi
+              git pull --rebase origin main || break
+            done
           else
             echo "No new checkpoint or Excel changes to commit."
           fi
