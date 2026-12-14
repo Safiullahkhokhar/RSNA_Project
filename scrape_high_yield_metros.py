@@ -1,7 +1,5 @@
 import argparse
-import itertools
 import os
-import string
 import sys
 import time
 from typing import Any
@@ -60,8 +58,14 @@ EXTRA_US_CITIES: list[tuple[str, str]] = [
     ("Madison", "WI"),
 ]
 
-TWO_LETTER_PREFIXES: list[str] = [
-    "".join(pair) for pair in itertools.product(string.ascii_lowercase, repeat=2)
+COMMON_FIRST_CHARS = "abcdeflmnoprstuw"
+COMMON_SECOND_CHARS = "aeioulnrst"
+
+PRUNED_TWO_LETTER_PREFIXES: list[str] = [
+    f"{a}{b}"
+    for a in COMMON_FIRST_CHARS
+    for b in COMMON_SECOND_CHARS
+    if f"{a}{b}" not in {"qd", "qz", "xq", "xz"}
 ]
 
 LEGACY_PREFIXES: list[str] = list(
@@ -128,21 +132,24 @@ def build_member_record(
 
 
 def build_search_slices() -> list[tuple[str, str, str, str]]:
-    """Return list of (city, state, prefix, mode_tag)."""
+    """Return prioritized (city, state, prefix, mode_tag) slices."""
     slices: list[tuple[str, str, str, str]] = []
 
-    # 1. Two-letter prefixes for capped metros
-    for city, state in CAPPED_METROS:
-        for q in TWO_LETTER_PREFIXES:
-            slices.append((city, state, q, "METRO_2L"))
-
-    # 2. Extra US cities with two-letter prefixes (and bare city first)
+    # 1. Base city searches for extra US cities first (fast broad sweep)
     for city, state in EXTRA_US_CITIES:
         slices.append((city, state, "", "CITY_BASE"))
-        for q in TWO_LETTER_PREFIXES:
+
+    # 2. Pruned two-letter prefixes for capped metros
+    for city, state in CAPPED_METROS:
+        for q in PRUNED_TWO_LETTER_PREFIXES:
+            slices.append((city, state, q, "METRO_2L"))
+
+    # 3. Pruned two-letter prefixes for extra US cities
+    for city, state in EXTRA_US_CITIES:
+        for q in PRUNED_TWO_LETTER_PREFIXES:
             slices.append((city, state, q, "CITY_2L"))
 
-    # 3. Remaining legacy prefixes for capped metros as fallback
+    # 4. Remaining legacy prefixes for capped metros as fallback
     for city, state in CAPPED_METROS:
         for q in LEGACY_PREFIXES:
             slices.append((city, state, q, "METRO_HY"))
