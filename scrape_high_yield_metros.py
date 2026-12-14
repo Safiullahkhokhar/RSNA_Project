@@ -1,5 +1,7 @@
 import argparse
+import itertools
 import os
+import string
 import sys
 import time
 from typing import Any
@@ -27,21 +29,53 @@ CAPPED_METROS: list[tuple[str, str]] = [
     ("San Francisco", "CA"),
 ]
 
-HIGH_YIELD_PREFIXES: list[str] = list(
+EXTRA_US_CITIES: list[tuple[str, str]] = [
+    ("Phoenix", "AZ"),
+    ("Tucson", "AZ"),
+    ("Denver", "CO"),
+    ("Miami", "FL"),
+    ("Orlando", "FL"),
+    ("Tampa", "FL"),
+    ("Jacksonville", "FL"),
+    ("Baltimore", "MD"),
+    ("Bethesda", "MD"),
+    ("Ann Arbor", "MI"),
+    ("Detroit", "MI"),
+    ("Minneapolis", "MN"),
+    ("Charlotte", "NC"),
+    ("Durham", "NC"),
+    ("Newark", "NJ"),
+    ("Cleveland", "OH"),
+    ("Columbus", "OH"),
+    ("Cincinnati", "OH"),
+    ("Portland", "OR"),
+    ("Pittsburgh", "PA"),
+    ("Nashville", "TN"),
+    ("Austin", "TX"),
+    ("San Antonio", "TX"),
+    ("Salt Lake City", "UT"),
+    ("Richmond", "VA"),
+    ("Charlottesville", "VA"),
+    ("Milwaukee", "WI"),
+    ("Madison", "WI"),
+]
+
+TWO_LETTER_PREFIXES: list[str] = [
+    "".join(pair) for pair in itertools.product(string.ascii_lowercase, repeat=2)
+]
+
+LEGACY_PREFIXES: list[str] = list(
     dict.fromkeys(
         [
             "ro", "sm", "Jo", "Dad", "sh", "br", "On", "ch", "ha", "Da", "wi",
-            "Date", "the", "the", "On", "st", "be", "co", "Okay.", "for",
-            "al", "An", "ar", "to", "ca", "de", "the", "he", "yes", "to",
-            "the", "li", "MC", "and", "Our", "N", "ne", "or", "ph", "re",
-            "ri", "sc", "Dad", "th", "Four", "When", "bo", "Mom", "cl", "cr",
-            "do", "du", "Okay.", "fi", "fl", "Heart", "fr", "ge", "Gi", "go",
-            "gr", "gu", "Hi", "ho", "huh", "I", "to", "I", "Mine", "lo",
-            "Lu", "ly", "Wow", "my", "and", "now", "od", "ol", "or", "ow",
-            "pr", "Whoa", "ru", "Ry", "OR", "yes.", "SK", "So", "sp", "sr",
-            "", "SW", "and", "the", "tea", "to", "tr", "", "S", "un",
-            "ve", "vi", "vo", "we", "Wh", "wo", "wr", "Wu", "yes", "yes",
-            "I", "Yu", "Za",
+            "Date", "the", "st", "be", "co", "Okay.", "for", "al", "An", "ar",
+            "to", "ca", "de", "he", "yes", "li", "MC", "and", "Our", "N", "ne",
+            "or", "ph", "re", "ri", "sc", "th", "Four", "When", "bo", "Mom",
+            "cl", "cr", "do", "du", "fi", "fl", "Heart", "fr", "ge", "Gi", "go",
+            "gr", "gu", "Hi", "ho", "huh", "I", "Mine", "lo", "Lu", "ly", "Wow",
+            "my", "now", "od", "ol", "ow", "pr", "Whoa", "ru", "Ry", "OR",
+            "yes.", "SK", "So", "sp", "sr", "", "SW", "tea", "tr", "S", "un",
+            "ve", "vi", "vo", "we", "Wh", "wo", "wr", "Wu", "Yu", "Za",
         ]
     )
 )
@@ -93,6 +127,29 @@ def build_member_record(
     return rec
 
 
+def build_search_slices() -> list[tuple[str, str, str, str]]:
+    """Return list of (city, state, prefix, mode_tag)."""
+    slices: list[tuple[str, str, str, str]] = []
+
+    # 1. Two-letter prefixes for capped metros
+    for city, state in CAPPED_METROS:
+        for q in TWO_LETTER_PREFIXES:
+            slices.append((city, state, q, "METRO_2L"))
+
+    # 2. Extra US cities with two-letter prefixes (and bare city first)
+    for city, state in EXTRA_US_CITIES:
+        slices.append((city, state, "", "CITY_BASE"))
+        for q in TWO_LETTER_PREFIXES:
+            slices.append((city, state, q, "CITY_2L"))
+
+    # 3. Remaining legacy prefixes for capped metros as fallback
+    for city, state in CAPPED_METROS:
+        for q in LEGACY_PREFIXES:
+            slices.append((city, state, q, "METRO_HY"))
+
+    return slices
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--headless", action="store_true")
@@ -140,6 +197,7 @@ def main() -> None:
     initial_count = len(members_db)
     added_count = 0
     slices_run = 0
+    all_slices = build_search_slices()
 
     launch_args = ["--no-sandbox", "--disable-dev-shm-usage"] if headless_mode else []
     state_file = opts.storage_state or STORAGE_STATE_PATH
@@ -169,82 +227,81 @@ def main() -> None:
                 rsna.DIRECTORY_URL,
                 wait_selector=rsna.MAIN_SEARCH_INPUT,
             )
-            for city, state in CAPPED_METROS:
+            for city, state, q, mode_tag in all_slices:
                 if time_expired():
                     print("Reached max-minutes limit; stop cleanly.")
                     break
-                for q in HIGH_YIELD_PREFIXES:
-                    if time_expired():
-                        print("Reached max-minutes limit; stop cleanly.")
-                        break
 
-                    query_str = f"{city} {q}".strip()
-                    search_key = f"METRO_HY|City={city}|State={state}|Q={q}"
-                    if search_key in completed:
-                        continue
+                query_str = f"{city} {q}".strip()
+                search_key = f"METRO_HY|City={city}|State={state}|Q={q}"
+                dead_zero_key = f"DEAD_ZERO|City={city}|State={state}|Q={q}"
+                if search_key in completed or dead_zero_key in completed:
+                    continue
 
-                    slices_run += 1
-                    print(f"[High-Yield Metro] State={state} | query='{query_str}'")
-                    result = rsna.run_us_search_all_pages(
-                        page,
-                        query_text=query_str,
-                        job_code="",
-                        state_code=state,
-                        fresh_reload=False,
-                    )
+                slices_run += 1
+                print(f"[{mode_tag}] State={state} | query='{query_str}'")
+                result = rsna.run_us_search_all_pages(
+                    page,
+                    query_text=query_str,
+                    job_code="",
+                    state_code=state,
+                    fresh_reload=False,
+                )
 
-                    if isinstance(result, tuple) and len(result) >= 3:
-                        all_by_url, pages_seen, hit_cap = result[0], result[1], result[2]
-                    else:
-                        all_by_url, pages_seen, hit_cap = {}, 0, False
+                if isinstance(result, tuple) and len(result) >= 3:
+                    all_by_url, pages_seen, hit_cap = result[0], result[1], result[2]
+                else:
+                    all_by_url, pages_seen, hit_cap = {}, 0, False
 
-                    new_in_slice = 0
-                    found_in_slice = len(all_by_url) if isinstance(all_by_url, dict) else 0
+                new_in_slice = 0
+                found_in_slice = len(all_by_url) if isinstance(all_by_url, dict) else 0
 
-                    if isinstance(all_by_url, dict):
-                        for url, meta in all_by_url.items():
-                            url_str = str(url).strip()
-                            if not url_str:
-                                continue
-                            if url_str in members_db:
-                                if state and not members_db[url_str].get("State"):
-                                    members_db[url_str]["State"] = state
-                                if city and not members_db[url_str].get("City"):
-                                    members_db[url_str]["City"] = city
-                                continue
+                if isinstance(all_by_url, dict):
+                    for url, meta in all_by_url.items():
+                        url_str = str(url).strip()
+                        if not url_str:
+                            continue
+                        if url_str in members_db:
+                            if state and not members_db[url_str].get("State"):
+                                members_db[url_str]["State"] = state
+                            if city and not members_db[url_str].get("City"):
+                                members_db[url_str]["City"] = city
+                            continue
 
-                            rec = build_member_record(
-                                page=page,
-                                url=url_str,
-                                meta=meta if isinstance(meta, dict) else {},
-                                city=city,
-                                state=state,
-                                query_str=query_str,
-                            )
-                            if is_error_record(rec):
-                                continue
-
-                            members_db[url_str] = rec
-                            new_in_slice += 1
-                            added_count += 1
-
-                    if not hit_cap:
-                        completed.add(search_key)
-
-                    print(
-                        f"  -> found={found_in_slice} (pages={pages_seen}, hit_cap={hit_cap}) | "
-                        f"+{new_in_slice} new (unique total: {len(members_db)})"
-                    )
-
-                    if new_in_slice > 0 or slices_run % 10 == 0:
-                        rsna.save_checkpoint(members_db, completed)
-                        rsna.export_to_excel(
-                            members_db,
-                            EXCEL_PATH,
-                            label="Metro High-Yield",
+                        rec = build_member_record(
+                            page=page,
+                            url=url_str,
+                            meta=meta if isinstance(meta, dict) else {},
+                            city=city,
+                            state=state,
+                            query_str=query_str,
                         )
+                        if is_error_record(rec):
+                            continue
 
-                    time.sleep(0.5)
+                        members_db[url_str] = rec
+                        new_in_slice += 1
+                        added_count += 1
+
+                if not hit_cap:
+                    completed.add(search_key)
+                elif found_in_slice == 0 and new_in_slice == 0:
+                    completed.add(dead_zero_key)
+
+                print(
+                    f"  -> found={found_in_slice} (pages={pages_seen}, hit_cap={hit_cap}) | "
+                    f"+{new_in_slice} new (unique total: {len(members_db)})"
+                )
+
+                if new_in_slice > 0 or slices_run % 10 == 0:
+                    rsna.save_checkpoint(members_db, completed)
+                    rsna.export_to_excel(
+                        members_db,
+                        EXCEL_PATH,
+                        label="Metro High-Yield",
+                    )
+
+                time.sleep(0.5)
         except KeyboardInterrupt:
             print("\nStopped by user (Ctrl+C). Saving checkpoint and final Excel...")
         finally:
