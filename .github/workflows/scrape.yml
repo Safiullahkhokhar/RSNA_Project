@@ -84,12 +84,28 @@ jobs:
           if ! git diff --cached --quiet; then
             BATCH_LABEL="${{ inputs.batch_index || 'scheduled' }}"
             git commit -m "chore: checkpoint RSNA records [batch ${BATCH_LABEL}]"
+            PUSHED=0
             for i in 1 2 3; do
               if git push origin HEAD:main; then
+                PUSHED=1
                 break
               fi
-              git pull --rebase origin main || break
+              if ! git pull --rebase origin main; then
+                echo "Rebase conflict detected on generated files; resolving with latest scraper output..."
+                git rebase --abort || true
+                git fetch origin main
+                git reset --soft origin/main
+                git add -f RSNA_US_Members_All.xlsx rsna_us_paginated_checkpoint.json
+                git commit -m "chore: checkpoint RSNA records [batch ${BATCH_LABEL}]" || true
+                if git push --force-with-lease origin HEAD:main; then
+                  PUSHED=1
+                  break
+                fi
+              fi
             done
+            if [ "$PUSHED" -ne 1 ]; then
+              echo "::warning::Could not push checkpoint commit after retries; artifact backup is still uploaded."
+            fi
           else
             echo "No new checkpoint or Excel changes to commit."
           fi

@@ -103,6 +103,7 @@ def build_member_record(
     city: str,
     state: str,
     query_str: str,
+    job_label: str = "",
 ) -> dict[str, Any]:
     rec: dict[str, Any] = {}
     try:
@@ -128,31 +129,98 @@ def build_member_record(
         if query_str not in specs:
             specs.append(query_str)
         rec["Specialities"] = specs
+    if job_label:
+        jobs = rec.get("Job Functions")
+        if not isinstance(jobs, list):
+            jobs = []
+        if job_label not in jobs:
+            jobs.append(job_label)
+        rec["Job Functions"] = jobs
     return rec
 
 
-def build_search_slices() -> list[tuple[str, str, str, str]]:
-    """Return prioritized (city, state, prefix, mode_tag) slices."""
-    slices: list[tuple[str, str, str, str]] = []
+def build_search_slices() -> list[dict[str, str]]:
+    """Return prioritized slice dicts across State+Job, State+Specialty, and Metro/City queries."""
+    slices: list[dict[str, str]] = []
+    states = getattr(rsna, "ALL_US_STATES", [])
+    job_functions = getattr(rsna, "ALL_JOB_FUNCTIONS", [])
+    specialties = getattr(rsna, "SEARCH_QUERIES", [])
 
-    # 1. Base city searches for extra US cities first (fast broad sweep)
+    # 1. State + Job Function slices
+    for state in states:
+        for job_code, job_label in job_functions:
+            slices.append({
+                "mode": "STATE_JOB",
+                "state": state,
+                "city": "",
+                "query_text": "",
+                "job_code": job_code,
+                "job_label": job_label,
+                "key_tag": f"JOB={job_code}|Q=",
+            })
+
+    # 2. State + Specialty/Query slices
+    for state in states:
+        for q in specialties:
+            slices.append({
+                "mode": "STATE_SPEC",
+                "state": state,
+                "city": "",
+                "query_text": q,
+                "job_code": "",
+                "job_label": "",
+                "key_tag": f"JOB=|Q={q}",
+            })
+
+    # 3. Extra US city base queries
     for city, state in EXTRA_US_CITIES:
-        slices.append((city, state, "", "CITY_BASE"))
+        slices.append({
+            "mode": "CITY_BASE",
+            "state": state,
+            "city": city,
+            "query_text": city,
+            "job_code": "",
+            "job_label": "",
+            "key_tag": f"City={city}|Q=",
+        })
 
-    # 2. Pruned two-letter prefixes for capped metros
+    # 4. Pruned 2-letter prefixes for capped metros and extra cities
     for city, state in CAPPED_METROS:
         for q in PRUNED_TWO_LETTER_PREFIXES:
-            slices.append((city, state, q, "METRO_2L"))
+            slices.append({
+                "mode": "METRO_2L",
+                "state": state,
+                "city": city,
+                "query_text": f"{city} {q}".strip(),
+                "job_code": "",
+                "job_label": "",
+                "key_tag": f"City={city}|Q={q}",
+            })
 
-    # 3. Pruned two-letter prefixes for extra US cities
     for city, state in EXTRA_US_CITIES:
         for q in PRUNED_TWO_LETTER_PREFIXES:
-            slices.append((city, state, q, "CITY_2L"))
+            slices.append({
+                "mode": "CITY_2L",
+                "state": state,
+                "city": city,
+                "query_text": f"{city} {q}".strip(),
+                "job_code": "",
+                "job_label": "",
+                "key_tag": f"City={city}|Q={q}",
+            })
 
-    # 4. Remaining legacy prefixes for capped metros as fallback
+    # 5. Legacy prefixes for capped metros as fallback
     for city, state in CAPPED_METROS:
         for q in LEGACY_PREFIXES:
-            slices.append((city, state, q, "METRO_HY"))
+            slices.append({
+                "mode": "METRO_HY",
+                "state": state,
+                "city": city,
+                "query_text": f"{city} {q}".strip(),
+                "job_code": "",
+                "job_label": "",
+                "key_tag": f"City={city}|Q={q}",
+            })
 
     return slices
 
@@ -234,23 +302,31 @@ def main() -> None:
                 rsna.DIRECTORY_URL,
                 wait_selector=rsna.MAIN_SEARCH_INPUT,
             )
-            for city, state, q, mode_tag in all_slices:
+            for item in all_slices:
                 if time_expired():
                     print("Reached max-minutes limit; stop cleanly.")
                     break
 
-                query_str = f"{city} {q}".strip()
-                search_key = f"METRO_HY|City={city}|State={state}|Q={q}"
-                dead_zero_key = f"DEAD_ZERO|City={city}|State={state}|Q={q}"
+                mode_tag = item["mode"]
+                state = item["state"]
+                city = item["city"]
+                query_str = item["query_text"]
+                job_code = item["job_code"]
+                job_label = item["job_label"]
+                key_tag = item["key_tag"]
+
+                search_key = f"{mode_tag}|State={state}|{key_tag}"
+                dead_zero_key = f"DEAD_ZERO|State={state}|{key_tag}"
                 if search_key in completed or dead_zero_key in completed:
                     continue
 
                 slices_run += 1
-                print(f"[{mode_tag}] State={state} | query='{query_str}'")
+                label_detail = query_str or job_label or job_code or "ALL"
+                print(f"[{mode_tag}] State={state} | query='{label_detail}'")
                 result = rsna.run_us_search_all_pages(
                     page,
                     query_text=query_str,
-                    job_code="",
+                    job_code=job_code,
                     state_code=state,
                     fresh_reload=False,
                 )
@@ -273,6 +349,14 @@ def main() -> None:
                                 members_db[url_str]["State"] = state
                             if city and not members_db[url_str].get("City"):
                                 members_db[url_str]["City"] = city
+                            if job_label:
+                                jobs = members_db[url_str].setdefault("Job Functions", [])
+                                if job_label not in jobs:
+                                    jobs.append(job_label)
+                            if query_str:
+                                specs = members_db[url_str].setdefault("Specialities", [])
+                                if query_str not in specs:
+                                    specs.append(query_str)
                             continue
 
                         rec = build_member_record(
@@ -282,6 +366,7 @@ def main() -> None:
                             city=city,
                             state=state,
                             query_str=query_str,
+                            job_label=job_label,
                         )
                         if is_error_record(rec):
                             continue
