@@ -66,26 +66,27 @@ jobs:
           fi
 
       - name: Run profile enrichment batch
-        env:
-          HEADLESS: "1"
-          UNATTENDED: "1"
-          RSNA_STORAGE_STATE: "rsna_storage_state.json"
-          MAX_MINUTES: "300"
-        run: |
-          BATCH_IDX="${{ inputs.batch_index || '1' }}"
-          LIMIT="${{ inputs.batch_limit || '2000' }}"
-          FRESH_FLAG=""
-          if [ "${{ inputs.fresh_start || 'true' }}" = "true" ] && [ "$BATCH_IDX" = "1" ]; then
-            FRESH_FLAG="--fresh"
-          fi
-          python enrich_profiles_playwright.py \
-            --headless \
-            --no-prompt \
-            $FRESH_FLAG \
-            --limit "${LIMIT}" \
-            --delay-ms 350 \
-            --max-minutes 300 \
-            --storage-state rsna_storage_state.json
+    env:
+      HEADLESS: "1"
+      UNATTENDED: "1"
+      RSNA_STORAGE_STATE: "rsna_storage_state.json"
+      MAX_MINUTES: "300"
+    run: |
+      BATCH_IDX="${{ inputs.batch_index || '1' }}"
+      LIMIT="${{ inputs.batch_limit || '2000' }}"
+      FRESH_FLAG=""
+      if [ "${{ inputs.fresh_start || 'true' }}" = "true" ] && [ "$BATCH_IDX" = "1" ]; then
+        FRESH_FLAG="--fresh"
+      fi
+      python enrich_profiles_playwright.py \
+        --headless \
+        --no-prompt \
+        $FRESH_FLAG \
+        --excel RSNA_US_Merged_Cleaned.xlsx \
+        --limit "${LIMIT}" \
+        --delay-ms 350 \
+        --max-minutes 300 \
+        --storage-state rsna_storage_state.json
 
       - name: Upload backup artifact
         if: always()
