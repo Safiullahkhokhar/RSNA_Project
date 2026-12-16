@@ -12,7 +12,7 @@ import openpyxl
 from playwright.async_api import Page, async_playwright
 
 DIRECTORY_URL = "https://payment.rsna.org/Membership/National-Members"
-EXCEL_FILE = Path("RSNA_US_Members.xlsx")
+EXCEL_FILE = Path("RSNA_US_Members_All.xlsx")
 CHECKPOINT_FILE = Path("rsna_us_paginated_checkpoint.json")
 STORAGE_STATE_FILE = Path("rsna_storage_state.json")
 TARGET_RECORDS = 20000
@@ -319,25 +319,66 @@ def is_valid_member_record(rec: dict[str, Any]) -> bool:
     return is_us_member_record(rec)
 
 
+def seed_records_from_existing_excel(records: dict[str, dict[str, Any]]) -> int:
+    if not EXCEL_FILE.exists():
+        return 0
+    seeded = 0
+    try:
+        wb = openpyxl.load_workbook(EXCEL_FILE, read_only=True, data_only=True)
+        ws = wb.active
+        rows_iter = ws.iter_rows(values_only=True)
+        header_row = next(rows_iter, None)
+        if not header_row:
+            wb.close()
+            return 0
+        headers = [str(h).strip() if h is not None else "" for h in header_row]
+        for row in rows_iter:
+            raw_dict = {
+                headers[i]: ("" if row[i] is None else str(row[i]).strip())
+                for i in range(min(len(headers), len(row)))
+                if headers[i]
+            }
+            m = map_to_client_schema(raw_dict)
+            if is_valid_member_record(m):
+                rk = normalize_key(m)
+                if rk not in records:
+                    records[rk] = m
+                    seeded += 1
+        wb.close()
+    except Exception as exc:
+        print(f"Warning: could not seed from {EXCEL_FILE}: {exc}", flush=True)
+    return seeded
+
+
 def load_checkpoint(fresh: bool = False) -> dict[str, Any]:
+    records: dict[str, dict[str, Any]] = {}
+    completed_slices: list[str] = []
+    dead_zero_slices: list[str] = []
+
     if not fresh and CHECKPOINT_FILE.exists():
         try:
             data = json.loads(CHECKPOINT_FILE.read_text(encoding="utf-8"))
             raw_records = data.get("records", {})
-            cleaned_records: dict[str, dict[str, Any]] = {}
             if isinstance(raw_records, dict):
                 for _, v in raw_records.items():
                     if isinstance(v, dict):
                         m = map_to_client_schema(v)
                         if is_valid_member_record(m):
-                            cleaned_records[normalize_key(m)] = m
-            data["records"] = cleaned_records
-            data.setdefault("completed_slices", [])
-            data.setdefault("dead_zero_slices", [])
-            return data
+                            records[normalize_key(m)] = m
+            completed_slices = list(data.get("completed_slices", []))
+            dead_zero_slices = list(data.get("dead_zero_slices", []))
         except Exception as exc:
-            print(f"Warning: failed to parse {CHECKPOINT_FILE}: {exc}")
-    return {"records": {}, "completed_slices": [], "dead_zero_slices": []}
+            print(f"Warning: failed to parse {CHECKPOINT_FILE}: {exc}", flush=True)
+
+    seeded = seed_records_from_existing_excel(records)
+    if seeded > 0:
+        print(f"Seeded {seeded} existing valid US records from {EXCEL_FILE}.", flush=True)
+
+    return {
+        "records": records,
+        "completed_slices": completed_slices,
+        "dead_zero_slices": dead_zero_slices,
+    }
 
 
 def save_checkpoint(cp: dict[str, Any]) -> None:
@@ -666,14 +707,17 @@ async def safe_close_browser(browser: Any) -> None:
         pass
 
 
-async def run(headless: bool, max_minutes: int, target: int, fresh: bool = True) -> None:
+async def run(
+    headless: bool,
+    max_minutes: int,
+    target: int,
+    fresh: bool = False,
+    storage_state_path: Path = STORAGE_STATE_FILE,
+) -> None:
     start_ts = time.time()
     deadline = start_ts + (max_minutes * 60)
 
     cp = load_checkpoint(fresh=fresh)
-    if not fresh and len(cp.get("records", {})) == 0 and (cp.get("completed_slices") or cp.get("dead_zero_slices")):
-        print("Detected stale empty checkpoint with prior slice history; resetting from scratch.", flush=True)
-        cp = load_checkpoint(fresh=True)
     records: dict[str, dict[str, Any]] = cp["records"]
     completed: set[str] = set(cp["completed_slices"])
     dead_zero: set[str] = set(cp["dead_zero_slices"])
@@ -692,8 +736,8 @@ async def run(headless: bool, max_minutes: int, target: int, fresh: bool = True)
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=headless)
             context_kwargs: dict[str, Any] = {}
-            if STORAGE_STATE_FILE.exists():
-                context_kwargs["storage_state"] = str(STORAGE_STATE_FILE)
+            if storage_state_path.exists():
+                context_kwargs["storage_state"] = str(storage_state_path)
             context = await browser.new_context(**context_kwargs)
             page = await context.new_page()
 
@@ -709,7 +753,7 @@ async def run(headless: bool, max_minutes: int, target: int, fresh: bool = True)
                     target_reached = True
                     break
                 if time.time() >= deadline:
-                    print("Reached max-minutes limit; stop cleanly.", flush=True)
+                    print("Reached max-minutes limit; stopping cleanly.", flush=True)
                     break
 
                 key = make_slice_key(s)
@@ -803,10 +847,17 @@ def main() -> None:
     parser.add_argument("--headless", action="store_true", help="Run Chromium in headless mode")
     parser.add_argument("--max-minutes", type=int, default=300, help="Clean stop budget in minutes")
     parser.add_argument("--target", type=int, default=TARGET_RECORDS, help="Target number of unique records")
-    parser.add_argument("--fresh", action="store_true", default=True, help="Reset checkpoint and start from scratch (default: True)")
+    parser.add_argument("--fresh", action="store_true", default=False, help="Reset checkpoint and start from scratch")
     parser.add_argument("--resume", action="store_true", help="Resume from existing checkpoint instead of resetting")
+    parser.add_argument("--no-prompt", action="store_true", help="Run unattended without prompts")
+    parser.add_argument(
+        "--storage-state",
+        type=str,
+        default=str(STORAGE_STATE_FILE),
+        help="Path to Playwright storage state JSON",
+    )
     args = parser.parse_args()
-    use_fresh = False if args.resume else bool(args.fresh)
+    use_fresh = bool(args.fresh) and not bool(args.resume)
     try:
         asyncio.run(
             run(
@@ -814,6 +865,7 @@ def main() -> None:
                 max_minutes=args.max_minutes,
                 target=args.target,
                 fresh=use_fresh,
+                storage_state_path=Path(args.storage_state),
             )
         )
     except (KeyboardInterrupt, asyncio.CancelledError):
