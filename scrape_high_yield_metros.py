@@ -33,6 +33,7 @@ US_STATE_NAMES = {
     "VT": "Vermont", "VA": "Virginia", "WA": "Washington", "WV": "West Virginia",
     "WI": "Wisconsin", "WY": "Wyoming", "DC": "District of Columbia",
 }
+STATE_NAME_TO_CODE = {v.lower(): k for k, v in US_STATE_NAMES.items()}
 ALL_US_STATES = list(US_STATE_NAMES.keys())
 
 TOP_STATES_PRIORITY = [
@@ -91,7 +92,7 @@ MULTI_FILTER_SPECS = [
     "Artificial Intelligence",
 ]
 
-# Exact 20 columns matching RSNA_US_Members.xlsx (excluding Unnamed: 15)
+# Exact 20 columns in exact order from Sample_RSNA_DATA.xlsx
 EXCEL_HEADERS = [
     "Person Name",
     "Title",
@@ -117,8 +118,58 @@ EXCEL_HEADERS = [
 
 STREET_SUFFIXES = (
     r"(?:St|Street|Ave|Avenue|Rd|Road|Blvd|Boulevard|Dr|Drive|Ln|Lane|Ct|Court|Cir|Circle|"
-    r"Pl|Place|Way|Pkwy|Parkway|Hwy|Highway|Ter|Terrace|Trce|Trace|Loop|Sq|Square|Apt|Unit|Ste|Suite|Rm|Box|Pkwy)"
+    r"Pl|Place|Way|Pkwy|Prky|Parkway|Hwy|Highway|Ter|Terrace|Trce|Trace|Loop|Sq|Square|"
+    r"Apt|Apartment|Unit|Ste|Suite|Rm|Slot|Box|#)"
 )
+
+
+def clean_cell_str(val: Any, strip_trailing_zero: bool = False) -> str:
+    if val is None:
+        return ""
+    s = str(val).strip()
+    if s.lower() in {"nan", "none", "null"}:
+        return ""
+    s = re.sub(r"\s+", " ", s).strip()
+    if strip_trailing_zero and re.fullmatch(r"\d+\.0", s):
+        s = s[:-2]
+    return s
+
+
+def normalize_state_code(raw_state: str) -> str:
+    st = clean_cell_str(raw_state)
+    if not st:
+        return ""
+    up = st.upper()
+    if up in US_STATE_NAMES:
+        return up
+    low = st.lower()
+    if low in STATE_NAME_TO_CODE:
+        return STATE_NAME_TO_CODE[low]
+    return ""
+
+
+def split_multi_values(primary_val: str, extra_vals: list[str], max_items: int) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    candidates: list[str] = []
+    if primary_val:
+        candidates.extend(re.split(r"[,\n;|]+", primary_val))
+    for ev in extra_vals:
+        if ev:
+            candidates.extend(re.split(r"[,\n;|]+", ev))
+    for item in candidates:
+        cleaned = re.sub(r"\s+", " ", item).strip()
+        if not cleaned or cleaned.lower() in {"nan", "none", "null"}:
+            continue
+        k = cleaned.lower()
+        if k not in seen:
+            seen.add(k)
+            out.append(cleaned)
+        if len(out) >= max_items:
+            break
+    while len(out) < max_items:
+        out.append("")
+    return out
 
 
 def ordered_states(all_states: list[str]) -> list[str]:
@@ -176,15 +227,15 @@ def make_slice_key(s: dict[str, str]) -> str:
 
 
 def normalize_key(rec: dict[str, Any]) -> str:
-    mcid = str(rec.get("Member ID (MCID)") or "").strip()
+    mcid = clean_cell_str(rec.get("Member ID (MCID)"), strip_trailing_zero=True)
     if mcid:
         return f"id:{mcid}"
-    profile = str(rec.get("Profile Link") or "").strip().lower()
+    profile = clean_cell_str(rec.get("Profile Link")).lower()
     if profile:
         return f"url:{profile}"
-    name = re.sub(r"\s+", " ", str(rec.get("Person Name") or "")).strip().lower()
-    city = str(rec.get("City") or "").strip().lower()
-    state = str(rec.get("State") or "").strip().upper()
+    name = clean_cell_str(rec.get("Person Name")).lower()
+    city = clean_cell_str(rec.get("City")).lower()
+    state = normalize_state_code(str(rec.get("State") or ""))
     return f"sig:{name}|{city}|{state}"
 
 
@@ -195,51 +246,55 @@ def extract_mcid_from_url(url: str) -> str:
     return m.group(1) if m else ""
 
 
-def extract_city_from_street_and_city(prefix_before_state: str) -> str:
-    txt = re.sub(r"\s+", " ", (prefix_before_state or "")).strip(" ,")
-    if not txt:
+def clean_city_name(raw_city: str) -> str:
+    city = clean_cell_str(raw_city).strip(" ,.-")
+    if not city:
         return ""
-
-    matches = list(re.finditer(rf"\b{STREET_SUFFIXES}\.?\b(?:\s+(?:Apt|Unit|Ste|Suite|Rm|Box|#)\s*[A-Za-z0-9-]+)?", txt, re.I))
+    if re.match(r"^(?:st|nd|rd|th)\s+[A-Za-z]", city, re.I):
+        city = re.sub(r"^(?:st|nd|rd|th)\s+", "", city, flags=re.I).strip()
+    matches = list(
+        re.finditer(
+            rf"\b{STREET_SUFFIXES}\.?(?:\s+[NSEW])?(?:\s+(?:Apt|Unit|Ste|Suite|Rm|Slot|Box|#)\s*[A-Za-z0-9/-]+)?",
+            city,
+            re.I,
+        )
+    )
     if matches:
-        tail = txt[matches[-1].end():].strip(" ,.-")
-        if tail and not re.match(r"^(?:Apt|Unit|Ste|Suite|Rm|Box|#|[A-Z]{1,2}|[0-9-]+)$", tail, re.I):
-            return tail
-
-    if re.match(r"^\d+\s+", txt):
-        words = txt.split(" ")
+        tail = city[matches[-1].end():].strip(" ,.-")
+        if tail and not re.match(r"^(?:Apt|Unit|Ste|Suite|Rm|Slot|Box|#|[A-Z]{1,2}|[0-9/-]+)$", tail, re.I):
+            city = tail
+    if re.match(r"^\d+\s+", city):
+        words = city.split(" ")
         if len(words) >= 2:
-            return words[-1].strip(" ,.")
-
-    return txt
+            city = words[-1].strip(" ,.")
+    return city
 
 
 def parse_address_or_location(raw_loc: str, raw_addr: str = "") -> dict[str, str]:
-    primary_line = re.sub(r"\s+", " ", (raw_loc or "")).strip()
-    full_addr_joined = re.sub(r"\s+", " ", (raw_addr or "")).strip()
+    primary_line = clean_cell_str(raw_loc)
+    full_addr_joined = clean_cell_str(raw_addr)
     if not primary_line and full_addr_joined:
         primary_line = full_addr_joined.split(" | ")[0].strip()
 
     city = ""
     state = ""
 
-    m_comma = re.search(r"([A-Za-z .'\-]+),\s*([A-Z]{2})(?:\s+\d{5}(?:-\d{4})?)?$", primary_line)
+    m_comma = re.search(r"([A-Za-z .'\-]+),\s*([A-Za-z]{2,20})(?:\s+\d{5}(?:-\d{4})?)?$", primary_line)
     if m_comma:
-        state = m_comma.group(2).strip().upper()
-        before_comma = primary_line[: m_comma.start()].strip()
-        if re.search(rf"\b{STREET_SUFFIXES}\.?\b", before_comma, re.I) or re.match(r"^\d+\s+", before_comma):
-            city = extract_city_from_street_and_city(before_comma)
-        else:
-            city = m_comma.group(1).strip()
+        st_candidate = normalize_state_code(m_comma.group(2))
+        if st_candidate in US_STATE_NAMES:
+            state = st_candidate
+            city = clean_city_name(m_comma.group(1))
     else:
         m_nocomma = re.search(r"([A-Za-z .'\-]+)\s+([A-Z]{2})(?:\s+\d{5}(?:-\d{4})?)?$", primary_line)
         if m_nocomma and m_nocomma.group(2).upper() in US_STATE_NAMES:
             state = m_nocomma.group(2).upper()
-            before_st = m_nocomma.group(1).strip()
-            city = extract_city_from_street_and_city(before_st)
+            city = clean_city_name(m_nocomma.group(1))
 
     location_val = primary_line if primary_line else (", ".join([p for p in (city, state) if p]))
-    address_val = full_addr_joined if full_addr_joined else (primary_line if m_comma or re.search(r"\b" + STREET_SUFFIXES + r"\b", primary_line, re.I) else "")
+    address_val = full_addr_joined if full_addr_joined else (
+        primary_line if (m_comma or re.search(rf"\b{STREET_SUFFIXES}\b", primary_line, re.I)) else ""
+    )
 
     return {
         "Location": location_val,
@@ -249,16 +304,64 @@ def parse_address_or_location(raw_loc: str, raw_addr: str = "") -> dict[str, str
     }
 
 
+def extract_inline_fields_from_name(raw_name: str, title: str, loc: str, emp: str) -> tuple[str, str, str, str]:
+    """Cleans inline 'Location: ...' and 'Employer: ...' inside Person Name while keeping Sample_RSNA_DATA.xlsx name+title style."""
+    s = clean_cell_str(raw_name)
+    loc_out = clean_cell_str(loc)
+    emp_out = clean_cell_str(emp)
+    title_out = clean_cell_str(title)
+
+    m_emp = re.search(r"\bEmployer:\s*(.*)$", s, re.I)
+    if m_emp:
+        emp_candidate = m_emp.group(1).strip(" :-")
+        if emp_candidate and not emp_out:
+            emp_out = emp_candidate
+        s = s[: m_emp.start()].strip()
+
+    m_loc = re.search(r"\bLocation:\s*(.+)$", s, re.I)
+    if m_loc:
+        loc_candidate = m_loc.group(1).strip(" :-")
+        if loc_candidate and not loc_out:
+            loc_out = loc_candidate
+        s = s[: m_loc.start()].strip()
+
+    s = re.sub(r"\b(?:Location|Employer):?\s*$", "", s, flags=re.I).strip(" ,")
+
+    if s and not title_out and "," in s:
+        _, tail = s.split(",", 1)
+        tail_clean = tail.strip()
+        if tail_clean and len(tail_clean) <= 40 and not re.search(r"\b(?:Location|Employer)\b", tail_clean, re.I):
+            title_out = tail_clean
+
+    return s, title_out, loc_out, emp_out
+
+
 def map_to_client_schema(raw_rec: dict[str, Any]) -> dict[str, Any]:
     mapped = {col: "" for col in EXCEL_HEADERS}
     for col in EXCEL_HEADERS:
-        if raw_rec.get(col) is not None:
-            mapped[col] = str(raw_rec.get(col)).strip()
+        strip_zero = col in {"Phone", "Phone2", "Phone3", "Phone4", "Member ID (MCID)"}
+        mapped[col] = clean_cell_str(raw_rec.get(col), strip_trailing_zero=strip_zero)
 
-    if mapped["Person Name"] and not mapped["Title"]:
-        m = re.match(r"^.+?,\s*([A-Za-z0-9().+\-/\s&]+)$", mapped["Person Name"])
-        if m and len(m.group(1).strip()) <= 35:
-            mapped["Title"] = m.group(1).strip()
+    cleaned_name, cleaned_title, cleaned_loc, cleaned_emp = extract_inline_fields_from_name(
+        mapped["Person Name"],
+        mapped["Title"],
+        mapped["Location"],
+        mapped["Employer"],
+    )
+    mapped["Person Name"] = cleaned_name
+    mapped["Title"] = cleaned_title
+    mapped["Location"] = cleaned_loc
+    mapped["Employer"] = cleaned_emp
+
+    emails = split_multi_values(mapped["Email"], [mapped["Email2"], mapped["Email3"]], 3)
+    mapped["Email"], mapped["Email2"], mapped["Email3"] = emails
+
+    phones = split_multi_values(
+        mapped["Phone"],
+        [mapped["Phone2"], mapped["Phone3"], mapped["Phone4"]],
+        4,
+    )
+    mapped["Phone"], mapped["Phone2"], mapped["Phone3"], mapped["Phone4"] = phones
 
     if not mapped["Member ID (MCID)"] and mapped["Profile Link"]:
         mapped["Member ID (MCID)"] = extract_mcid_from_url(mapped["Profile Link"])
@@ -267,39 +370,58 @@ def map_to_client_schema(raw_rec: dict[str, Any]) -> dict[str, Any]:
         mapped["Country"] = "United States"
 
     parsed_loc = parse_address_or_location(mapped["Location"], mapped["Address"])
-    if parsed_loc["Location"] and not raw_rec.get("Location"):
+    if parsed_loc["Location"]:
         mapped["Location"] = parsed_loc["Location"]
-    if parsed_loc["State"] and (not mapped["State"] or len(mapped["State"]) != 2):
-        mapped["State"] = parsed_loc["State"]
-    if parsed_loc["City"]:
-        mapped["City"] = parsed_loc["City"]
+
+    norm_st = normalize_state_code(mapped["State"])
+    mapped["State"] = norm_st or parsed_loc["State"]
+
+    cleaned_existing_city = clean_city_name(mapped["City"])
+    mapped["City"] = parsed_loc["City"] or cleaned_existing_city
+
     if parsed_loc["Address"] and not mapped["Address"]:
         mapped["Address"] = parsed_loc["Address"]
 
     return mapped
 
 
-def is_us_member_record(rec: dict[str, Any]) -> bool:
-    """Strictly keep only records whose Country is United States and have a valid 2-letter US state."""
+def is_us_member_record(
+    rec: dict[str, Any],
+    allow_missing_state: bool = False,
+    from_existing_file: bool = False,
+) -> bool:
     country = re.sub(r"\s+", " ", str(rec.get("Country") or "")).strip().lower()
-    if country != "united states":
+    us_countries = {"", "united states", "united states of america", "us", "usa", "u.s.", "u.s.a."}
+
+    if from_existing_file:
+        if country and country not in us_countries:
+            return False
+        return True
+
+    if country not in us_countries:
         return False
-    state = str(rec.get("State") or "").strip().upper()
-    if state not in US_STATE_NAMES:
-        return False
+
     loc_city = f"{rec.get('Location') or ''} {rec.get('City') or ''}".lower()
     non_us_markers = (
         "abu dhabi", "united arab emirates", "uae", "dubai", "london", "united kingdom",
-        "uk", "canada", "toronto", "vancouver", "india", "pakistan", "karachi", "lahore",
-        "islamabad", "larkana", "germany", "france", "australia", "japan", "china"
+        "canada", "toronto", "vancouver", "india", "pakistan", "karachi", "lahore",
+        "islamabad", "larkana", "germany", "france", "australia", "japan", "china", "brazil",
     )
     if any(re.search(rf"\b{re.escape(m)}\b", loc_city) for m in non_us_markers):
         return False
-    return True
+
+    state = normalize_state_code(str(rec.get("State") or ""))
+    if state in US_STATE_NAMES:
+        return True
+    return allow_missing_state
 
 
-def is_valid_member_record(rec: dict[str, Any]) -> bool:
-    name = str(rec.get("Person Name") or "").strip()
+def is_valid_member_record(
+    rec: dict[str, Any],
+    allow_missing_state: bool = False,
+    from_existing_file: bool = False,
+) -> bool:
+    name = clean_cell_str(rec.get("Person Name"))
     if not name:
         return False
     low = name.lower()
@@ -316,13 +438,17 @@ def is_valid_member_record(rec: dict[str, Any]) -> bool:
         return False
     if re.match(r"^\d+\s*[-–]\s*\d+\s+of\s+\d+\s+results?$", low):
         return False
-    return is_us_member_record(rec)
+    return is_us_member_record(
+        rec,
+        allow_missing_state=allow_missing_state,
+        from_existing_file=from_existing_file,
+    )
 
 
-def seed_records_from_existing_excel(records: dict[str, dict[str, Any]]) -> int:
+def seed_records_from_existing_excel(records: dict[str, dict[str, Any]]) -> dict[str, int]:
+    stats = {"total_rows": 0, "seeded": 0, "skipped_invalid": 0, "skipped_duplicate": 0}
     if not EXCEL_FILE.exists():
-        return 0
-    seeded = 0
+        return stats
     try:
         wb = openpyxl.load_workbook(EXCEL_FILE, read_only=True, data_only=True)
         ws = wb.active
@@ -330,24 +456,31 @@ def seed_records_from_existing_excel(records: dict[str, dict[str, Any]]) -> int:
         header_row = next(rows_iter, None)
         if not header_row:
             wb.close()
-            return 0
-        headers = [str(h).strip() if h is not None else "" for h in header_row]
+            return stats
+        headers = [clean_cell_str(h) for h in header_row]
         for row in rows_iter:
+            if row is None or all(v is None or clean_cell_str(v) == "" for v in row):
+                continue
+            stats["total_rows"] += 1
             raw_dict = {
-                headers[i]: ("" if row[i] is None else str(row[i]).strip())
+                headers[i]: row[i]
                 for i in range(min(len(headers), len(row)))
                 if headers[i]
             }
             m = map_to_client_schema(raw_dict)
-            if is_valid_member_record(m):
-                rk = normalize_key(m)
-                if rk not in records:
-                    records[rk] = m
-                    seeded += 1
+            if not is_valid_member_record(m, allow_missing_state=True, from_existing_file=True):
+                stats["skipped_invalid"] += 1
+                continue
+            rk = normalize_key(m)
+            if rk not in records:
+                records[rk] = m
+                stats["seeded"] += 1
+            else:
+                stats["skipped_duplicate"] += 1
         wb.close()
     except Exception as exc:
         print(f"Warning: could not seed from {EXCEL_FILE}: {exc}", flush=True)
-    return seeded
+    return stats
 
 
 def load_checkpoint(fresh: bool = False) -> dict[str, Any]:
@@ -363,16 +496,21 @@ def load_checkpoint(fresh: bool = False) -> dict[str, Any]:
                 for _, v in raw_records.items():
                     if isinstance(v, dict):
                         m = map_to_client_schema(v)
-                        if is_valid_member_record(m):
+                        if is_valid_member_record(m, allow_missing_state=True, from_existing_file=True):
                             records[normalize_key(m)] = m
             completed_slices = list(data.get("completed_slices", []))
             dead_zero_slices = list(data.get("dead_zero_slices", []))
         except Exception as exc:
             print(f"Warning: failed to parse {CHECKPOINT_FILE}: {exc}", flush=True)
 
-    seeded = seed_records_from_existing_excel(records)
-    if seeded > 0:
-        print(f"Seeded {seeded} existing valid US records from {EXCEL_FILE}.", flush=True)
+    seed_stats = seed_records_from_existing_excel(records)
+    if seed_stats["total_rows"] > 0:
+        print(
+            f"Excel seed summary ({EXCEL_FILE}): rows={seed_stats['total_rows']} | "
+            f"seeded_new={seed_stats['seeded']} | skipped_dup={seed_stats['skipped_duplicate']} | "
+            f"skipped_invalid={seed_stats['skipped_invalid']}",
+            flush=True,
+        )
 
     return {
         "records": records,
@@ -388,7 +526,11 @@ def save_checkpoint(cp: dict[str, Any]) -> None:
 
 
 def export_excel(records: dict[str, dict[str, Any]], label: str) -> None:
-    valid_records = [map_to_client_schema(r) for r in records.values() if is_valid_member_record(r)]
+    valid_records = [
+        map_to_client_schema(r)
+        for r in records.values()
+        if is_valid_member_record(r, allow_missing_state=True, from_existing_file=True)
+    ]
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Sheet1"
@@ -401,7 +543,7 @@ def export_excel(records: dict[str, dict[str, Any]], label: str) -> None:
     wb.save(tmp_xlsx)
     tmp_xlsx.replace(EXCEL_FILE)
     print(
-        f"Updated Excel [{label}]: {len(valid_records)} valid US records -> {EXCEL_FILE.resolve()}",
+        f"Updated Excel [{label}]: {len(valid_records)} records -> {EXCEL_FILE.resolve()}",
         flush=True,
     )
 
@@ -428,6 +570,64 @@ async def find_visible_search_input(page: Page) -> Any:
     return None
 
 
+async def try_select_country_us(page: Page) -> bool:
+    select_loc = page.locator("select").filter(
+        has=page.locator("option", has_text=re.compile(r"united states", re.I))
+    ).first
+    if await select_loc.count() > 0:
+        try:
+            if await select_loc.is_visible():
+                await select_loc.select_option(label=re.compile(r"united states", re.I), timeout=4000)
+                return True
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            for val in ("US", "USA", "United States", "United States of America"):
+                try:
+                    await select_loc.select_option(value=val, timeout=2500)
+                    return True
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    continue
+
+    for sel in (
+        "select[name*='country' i], select[id*='country' i]",
+        "select[name*='nation' i], select[id*='nation' i]",
+    ):
+        loc = page.locator(sel).first
+        if await loc.count() > 0:
+            try:
+                if await loc.is_visible():
+                    await loc.select_option(label=re.compile(r"united states", re.I), timeout=3000)
+                    return True
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                for val in ("US", "USA", "United States"):
+                    try:
+                        await loc.select_option(value=val, timeout=2500)
+                        return True
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        continue
+
+    for role_name in ("checkbox", "radio"):
+        opt = page.get_by_role(role_name, name=re.compile(r"united states", re.I)).first
+        if await opt.count() > 0:
+            try:
+                if await opt.is_visible() and not await opt.is_checked():
+                    await opt.click(timeout=3000)
+                    return True
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
+    return False
+
+
 async def apply_filters_and_search(page: Page, s: dict[str, str]) -> None:
     await page.goto(DIRECTORY_URL, wait_until="domcontentloaded", timeout=60000)
     await page.wait_for_timeout(1500)
@@ -444,21 +644,9 @@ async def apply_filters_and_search(page: Page, s: dict[str, str]) -> None:
         except Exception:
             pass
 
-    country_select = page.locator("select[name*='country' i], select[id*='country' i]").first
-    if await country_select.count() > 0:
-        try:
-            if await country_select.is_visible():
-                await country_select.select_option(label="United States", timeout=4000)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            try:
-                if await country_select.is_visible():
-                    await country_select.select_option(value="US", timeout=4000)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                pass
+    country_applied = await try_select_country_us(page)
+    if not country_applied:
+        print("  -> note: explicit Country=US control not found on page; relying on state/result filtering.", flush=True)
 
     if s.get("state"):
         state_select = page.locator("select[name*='state' i], select[id*='state' i]").first
@@ -633,7 +821,7 @@ async def extract_cards_on_page(page: Page, s: dict[str, str]) -> list[dict[str,
             "Member ID (MCID)": extract_mcid_from_url(item.get("profileLink", "")),
         }
         mapped = map_to_client_schema(rec)
-        if is_valid_member_record(mapped):
+        if is_valid_member_record(mapped, allow_missing_state=False, from_existing_file=False):
             parsed.append(mapped)
 
     return parsed
@@ -785,7 +973,7 @@ async def run(
                 added = 0
                 for rec in found_records:
                     clean_rec = map_to_client_schema(rec)
-                    if not is_valid_member_record(clean_rec):
+                    if not is_valid_member_record(clean_rec, allow_missing_state=False, from_existing_file=False):
                         continue
                     rk = normalize_key(clean_rec)
                     if rk not in records:
