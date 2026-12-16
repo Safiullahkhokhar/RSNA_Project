@@ -1,0 +1,153 @@
+name: RSNA Profile Enrichment
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch_index:
+        description: "Current batch number"
+        required: false
+        default: "1"
+      max_batches:
+        description: "Maximum chained batches per manual run"
+        required: false
+        default: "6"
+      batch_limit:
+        description: "Profiles to enrich per batch (0 = all remaining)"
+        required: false
+        default: "2000"
+      fresh_start:
+        description: "Start batch 1 from scratch (true/false)"
+        required: false
+        default: "true"
+  schedule:
+    - cron: "0 2 * * *"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: rsna-enricher-single-run
+  cancel-in-progress: false
+
+jobs:
+  enrich:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies and Chromium
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas openpyxl playwright
+          playwright install --with-deps chromium
+
+      - name: Restore RSNA session state from secret if present
+        env:
+          RSNA_STORAGE_STATE_B64: ${{ secrets.RSNA_STORAGE_STATE_B64 }}
+        run: |
+          CLEAN_B64=$(printf '%s' "$RSNA_STORAGE_STATE_B64" | tr -d '[:space:]')
+          if [ -n "$CLEAN_B64" ]; then
+            if printf '%s' "$CLEAN_B64" | base64 -d > rsna_storage_state.json 2>/dev/null; then
+              echo "Restored rsna_storage_state.json successfully."
+            else
+              rm -f rsna_storage_state.json
+              echo "::warning::RSNA_STORAGE_STATE_B64 was not valid Base64; continuing without restored storage state."
+            fi
+          fi
+
+      - name: Run profile enrichment batch
+        env:
+          HEADLESS: "1"
+          UNATTENDED: "1"
+          RSNA_STORAGE_STATE: "rsna_storage_state.json"
+          MAX_MINUTES: "300"
+        run: |
+          BATCH_IDX="${{ inputs.batch_index || '1' }}"
+          LIMIT="${{ inputs.batch_limit || '2000' }}"
+          FRESH_FLAG=""
+          if [ "${{ inputs.fresh_start || 'true' }}" = "true" ] && [ "$BATCH_IDX" = "1" ]; then
+            FRESH_FLAG="--fresh"
+          fi
+          python enrich_profiles_playwright.py \
+            --headless \
+            --no-prompt \
+            $FRESH_FLAG \
+            --limit "${LIMIT}" \
+            --delay-ms 350 \
+            --max-minutes 300 \
+            --storage-state rsna_storage_state.json
+
+      - name: Upload backup artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rsna-enrich-batch-${{ inputs.batch_index || 'scheduled' }}
+          path: |
+            RSNA_US_Merged_Cleaned.xlsx
+            enrich_checkpoint.json
+          retention-days: 7
+
+      - name: Commit updated checkpoint and Excel output
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f RSNA_US_Merged_Cleaned.xlsx enrich_checkpoint.json
+          if ! git diff --cached --quiet; then
+            BATCH_LABEL="${{ inputs.batch_index || 'scheduled' }}"
+            git commit -m "chore: enrich RSNA profiles [batch ${BATCH_LABEL}]"
+            PUSHED=0
+            for i in 1 2 3; do
+              if git push origin HEAD:main; then
+                PUSHED=1
+                break
+              fi
+              if ! git pull --rebase origin main; then
+                echo "Rebase conflict detected on generated files; resolving with latest enricher output..."
+                git rebase --abort || true
+                git fetch origin main
+                git reset --soft origin/main
+                git add -f RSNA_US_Merged_Cleaned.xlsx enrich_checkpoint.json
+                git commit -m "chore: enrich RSNA profiles [batch ${BATCH_LABEL}]" || true
+                if git push --force-with-lease origin HEAD:main; then
+                  PUSHED=1
+                  break
+                fi
+              fi
+            done
+            if [ "$PUSHED" -ne 1 ]; then
+              echo "::warning::Could not push enrich commit after retries; artifact backup is still uploaded."
+            fi
+          else
+            echo "No new checkpoint or Excel changes to commit."
+          fi
+
+      - name: Chain next batch if more work remains
+        if: always() && github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BATCH_INDEX: ${{ inputs.batch_index || '1' }}
+          MAX_BATCHES: ${{ inputs.max_batches || '6' }}
+          BATCH_LIMIT: ${{ inputs.batch_limit || '2000' }}
+        run: |
+          NEXT_IDX=$((BATCH_INDEX + 1))
+          if [ "$NEXT_IDX" -le "$MAX_BATCHES" ]; then
+            echo "Triggering next batch ($NEXT_IDX / $MAX_BATCHES)..."
+            gh workflow run enrich_profiles.yml \
+              --ref "${{ github.ref_name }}" \
+              -f batch_index="$NEXT_IDX" \
+              -f max_batches="$MAX_BATCHES" \
+              -f batch_limit="$BATCH_LIMIT" \
+              -f fresh_start="false" || true
+          else
+            echo "Reached max_batches ($MAX_BATCHES); stopping chain."
+          fi
